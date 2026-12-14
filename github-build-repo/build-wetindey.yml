@@ -1,0 +1,181 @@
+# Wetin Dey — builds the Android app on GitHub's free cloud computers.
+# This repo only holds the Wetin Dey changes (wetindey.patch). The build downloads Telegram's
+# open-source code at a fixed version, applies the changes, and compiles the APK / Play bundle.
+#
+# Run it: Actions tab → "Build Wetin Dey" → Run workflow. Download the result under "Artifacts".
+#
+# Repo secrets (Settings → Secrets and variables → Actions → New repository secret):
+#   WD_APP_ID              your Telegram api_id                       (required)
+#   WD_APP_HASH            your Telegram api_hash                     (required)
+#   GOOGLE_SERVICES_JSON   whole text of google-services.json        (optional: push notifications)
+#   KEYSTORE_BASE64        your upload keystore, base64              (optional: needed for Google Play)
+#   KEYSTORE_PASSWORD      keystore password                          (with KEYSTORE_BASE64)
+#   KEY_ALIAS              key alias, e.g. wetindey                   (with KEYSTORE_BASE64)
+#   KEY_PASSWORD           key password                               (with KEYSTORE_BASE64)
+name: Build Wetin Dey
+
+on:
+  workflow_dispatch:
+    inputs:
+      output:
+        description: "What to build"
+        type: choice
+        default: "Test APK (debug)"
+        options:
+          - "Test APK (debug)"
+          - "Release APK (smaller, faster)"
+          - "Play Store bundle (.aab)"
+      phones:
+        description: "Phone types (fewer = faster build)"
+        type: choice
+        default: "Modern phones only (arm64)"
+        options:
+          - "Modern phones only (arm64)"
+          - "All Android phones (arm64 + arm32)"
+          - "Everything incl. emulators (adds x86)"
+
+env:
+  TELEGRAM_REPO: https://github.com/DrKLO/Telegram.git
+  TELEGRAM_COMMIT: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7   # Telegram 13.4.6, the version wetindey.patch is made for
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Make disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/lib/node_modules || true
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      - name: Get the Wetin Dey changes
+        uses: actions/checkout@v4
+        with:
+          path: wetindey
+
+      - name: Get Telegram's open-source code (fixed version)
+        run: |
+          mkdir app && cd app
+          git init -q
+          git remote add origin "$TELEGRAM_REPO"
+          git fetch -q --depth 1 origin "$TELEGRAM_COMMIT"
+          git checkout -q FETCH_HEAD
+          echo "Downloading native libraries (video, calls, encryption)…"
+          git submodule update --init --recursive --depth 1 --jobs 8 || git submodule update --init --recursive --jobs 8
+          du -sh .
+
+      - name: Apply the Wetin Dey changes
+        working-directory: app
+        run: |
+          git apply --whitespace=nowarn ../wetindey/wetindey.patch
+          echo "Applied. Changed files:"; git status --short | head -60
+
+      - name: Choose phone types
+        working-directory: app
+        run: |
+          case "${{ inputs.phones }}" in
+            "Modern phones only"*) ABIS='"arm64-v8a"' ;;
+            "All Android phones"*) ABIS='"armeabi-v7a", "arm64-v8a"' ;;
+            *) ABIS='"armeabi-v7a", "arm64-v8a", "x86", "x86_64"' ;;
+          esac
+          sed -i "s/abiFilters \"armeabi-v7a\", \"arm64-v8a\", \"x86\", \"x86_64\"/abiFilters $ABIS/g" TMessagesProj_App/build.gradle
+          grep -n "abiFilters" TMessagesProj_App/build.gradle
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK, NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Telegram API keys
+        working-directory: app
+        env:
+          WD_APP_ID: ${{ secrets.WD_APP_ID }}
+          WD_APP_HASH: ${{ secrets.WD_APP_HASH }}
+        run: |
+          if [ -z "$WD_APP_ID" ] || [ -z "$WD_APP_HASH" ]; then
+            echo "::error::Add the WD_APP_ID and WD_APP_HASH secrets first (Settings → Secrets and variables → Actions)"; exit 1
+          fi
+          printf "sdk.dir=%s\nWD_APP_ID=%s\nWD_APP_HASH=%s\n" "$ANDROID_HOME" "$WD_APP_ID" "$WD_APP_HASH" > local.properties
+
+      - name: Firebase (push notifications)
+        working-directory: app
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > TMessagesProj_App/google-services.json
+            echo "Using your Firebase config."
+          else
+            echo "::warning::No GOOGLE_SERVICES_JSON secret: push notifications will be off in this build."
+            python3 - <<'EOF'
+          import json
+          def client(pkg, n):
+              return {"client_info": {"mobilesdk_app_id": f"1:111111111111:android:{n:016x}", "android_client_info": {"package_name": pkg}},
+                      "oauth_client": [], "api_key": [{"current_key": "AIzaSyPLACEHOLDER-PLACEHOLDER-000000000"}],
+                      "services": {"appinvite_service": {"other_platform_oauth_client": []}}}
+          data = {"project_info": {"project_number": "111111111111", "project_id": "wetindey-placeholder", "storage_bucket": "wetindey-placeholder.appspot.com"},
+                  "client": [client("com.wWetinDey", 1), client("com.wWetinDey.beta", 2)], "configuration_version": "1"}
+          json.dump(data, open("TMessagesProj_App/google-services.json", "w"), indent=2)
+          EOF
+          fi
+
+      - name: Signing key
+        working-directory: app
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > TMessagesProj/config/release.keystore
+            {
+              echo "RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
+              echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> gradle.properties
+            echo "Signing with your own key."
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret: signed with Telegram's public test key. Fine for testing; Google Play needs your own key."
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build (the first build takes 1–4 hours)
+        working-directory: app
+        run: |
+          case "${{ inputs.output }}" in
+            "Test APK"*) TASK=":TMessagesProj_App:assembleAfatDebug" ;;
+            "Release APK"*) TASK=":TMessagesProj_App:assembleAfatRelease" ;;
+            *) TASK=":TMessagesProj_App:bundleBundleAfatRelease" ;;
+          esac
+          chmod +x gradlew
+          ./gradlew $TASK --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" -Dorg.gradle.workers.max=4
+
+      - name: Collect the result
+        if: success()
+        run: |
+          mkdir -p out
+          find app/TMessagesProj_App/build/outputs -name '*.apk' -exec cp {} out/ \;
+          find app/TMessagesProj_App/build/outputs -name '*.aab' -exec cp {} out/ \;
+          cd out && for f in *; do mv "$f" "WetinDey-$(date +%Y%m%d)-$f"; done; ls -la
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: WetinDey-${{ github.run_number }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save the build log on failure
+        if: failure()
+        run: echo "Open the failed step above, copy the last 100 lines and send them for a fix."
